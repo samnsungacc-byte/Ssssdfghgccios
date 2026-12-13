@@ -1,0 +1,124 @@
+name: Build APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Accept Android licenses
+        continue-on-error: true
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Prepare project
+        run: |
+          P="$RUNNER_TEMP/proj"; J="$P/app/src/main/java/com/example/ioslock"
+          mkdir -p "$J" "$P/app/src/main/assets" "$P/app/src/main/res/values" "$RUNNER_TEMP/zips"
+          find . -name '*.zip' -exec unzip -oq {} -d "$RUNNER_TEMP/zips" \; || true
+          for f in LockUi MainHook NotifSource; do
+            S=$(find . "$RUNNER_TEMP/zips" -name "$f.java" | head -n 1)
+            if [ -z "$S" ]; then echo "ERROR: $f.java not found. Files in repo:"; find . -type f -not -path './.git/*'; exit 1; fi
+            cp "$S" "$J/"
+          done
+          sed -i 's/p\.setBlurBehindRadius(60);/try { de.robv.android.xposed.XposedHelpers.setIntField(p, "blurBehindRadius", 60); } catch (Throwable ignored) {}/' "$J/LockUi.java"
+          cd "$P"
+          if curl -sfI -m 20 https://api.xposed.info/de/robv/android/xposed/api/82/api-82.pom > /dev/null; then
+            echo "Using api.xposed.info"
+            XREPO="maven { url 'https://api.xposed.info/' }"; XDEP="compileOnly 'de.robv.android.xposed:api:82'"
+          else
+            echo "api.xposed.info unreachable - using local API stubs"
+            S="$P/stubsrc"; mkdir -p "$S/de/robv/android/xposed/callbacks" "$S/android/app" "$P/classes" "$P/libs"
+            cat > "$S/de/robv/android/xposed/IXposedHookLoadPackage.java" <<'EOF'
+          package de.robv.android.xposed;
+          public interface IXposedHookLoadPackage { void handleLoadPackage(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam p) throws Throwable; }
+          EOF
+            cat > "$S/de/robv/android/xposed/callbacks/XC_LoadPackage.java" <<'EOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage { public static final class LoadPackageParam { public String packageName; public ClassLoader classLoader; } }
+          EOF
+            cat > "$S/de/robv/android/xposed/XC_MethodHook.java" <<'EOF'
+          package de.robv.android.xposed;
+          public abstract class XC_MethodHook {
+            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
+            protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
+            public static final class MethodHookParam { public Object[] args; public Object thisObject; }
+            public class Unhook {}
+          }
+          EOF
+            cat > "$S/de/robv/android/xposed/XposedBridge.java" <<'EOF'
+          package de.robv.android.xposed;
+          public final class XposedBridge {
+            public static void log(String s) {}
+            public static java.util.Set<XC_MethodHook.Unhook> hookAllMethods(Class<?> c, String n, XC_MethodHook cb) { return null; }
+          }
+          EOF
+            cat > "$S/de/robv/android/xposed/XposedHelpers.java" <<'EOF'
+          package de.robv.android.xposed;
+          public final class XposedHelpers {
+            public static Class<?> findClass(String n, ClassLoader l) { return null; }
+            public static Object callMethod(Object o, String n, Object... a) { return null; }
+            public static Object callMethod(Object o, String n, Class<?>[] t, Object... a) { return null; }
+            public static Object callStaticMethod(Class<?> c, String n, Object... a) { return null; }
+            public static void setIntField(Object o, String n, int v) {}
+          }
+          EOF
+            cat > "$S/android/app/AndroidAppHelper.java" <<'EOF'
+          package android.app;
+          public class AndroidAppHelper { public static Application currentApplication() { return null; } }
+          EOF
+            AJ=$(ls "$ANDROID_HOME"/platforms/*/android.jar | tail -n 1)
+            javac -nowarn -cp "$AJ" -d "$P/classes" $(find "$S" -name '*.java')
+            jar cf "$P/libs/xposed-stub.jar" -C "$P/classes" .
+            XREPO=""; XDEP="compileOnly files('$P/libs/xposed-stub.jar')"
+          fi
+          cat > settings.gradle <<EOF
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); $XREPO } }
+          rootProject.name = 'IosLock'
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.9.1' apply false }
+          EOF
+          cat > app/build.gradle <<EOF
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.ioslock'
+              compileSdk 36
+              defaultConfig { applicationId 'com.example.ioslock'; minSdk 33; targetSdk 36; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies { $XDEP }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="iOS Lock" android:allowBackup="false">
+                  <meta-data android:name="xposedmodule" android:value="true"/>
+                  <meta-data android:name="xposeddescription" android:value="iOS-style lock screen for One UI"/>
+                  <meta-data android:name="xposedminversion" android:value="93"/>
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <resources><string-array name="xposed_scope"><item>com.android.systemui</item></string-array></resources>
+          EOF
+          echo "com.example.ioslock.MainHook" > app/src/main/assets/xposed_init
+      - name: Build debug APK
+        run: |
+          cd "$RUNNER_TEMP/proj"
+          gradle assembleDebug --console=plain > build.log 2>&1 || { tail -n 40 build.log; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IosLock-debug-apk
+          path: out/app-debug.apk
